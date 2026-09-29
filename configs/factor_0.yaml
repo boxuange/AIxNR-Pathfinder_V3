@@ -1,0 +1,402 @@
+
+# ============================================================
+# 1. Training steps and batch sizes
+# ============================================================
+
+n_steps: 40000               # Total outer training steps.
+  # Keep this unchanged for now. We only need the early/mid
+# training behavior to judge whether Mom still rises.
+
+batch_size: 128              # Training batch size.
+# Keep unchanged unless GPU memory becomes unstable.
+
+val_batch_size: 128          # Validation batch size.
+# Same as training batch size for a clean comparison.
+
+neighbor_forward_batch_size: 128
+  # Batch size used when forward-predicting neighboring boxes
+# for ghost-zone based constraint evaluation.
+
+write_out_freq: 500          # Save checkpoint every N steps.
+# Good enough for checking intermediate best models.
+
+
+# ============================================================
+# 2. Resolution and scaling
+# ============================================================
+
+res_level: 4                 # GRChombo AMR level corresponding to the input HDF5 data.
+
+scaling_factor: 0.00001      # Data scaling used inside the learning pipeline.
+# Keep consistent with your existing boson-star training setup.
+
+factor: 1                    # Super-resolution factor.
+  # factor=1 means this is effectively a correction / refinement
+# problem at the same resolution, not an upscaling task.
+
+
+# ============================================================
+# 3. Data paths and restart
+# ============================================================
+
+filenamesX: "/work/home/boxuange/bs_train_data/runs_SR/D*/hdf5/ScalarField_000000.3d.hdf5"
+  # Input boson-star HDF5 files.
+# Keep this pointed to your current dataset.
+
+data_x_range: null           # Optional crop in x. null = full range.
+data_y_range: null           # Optional crop in y. null = full range.
+data_z_range: null           # Optional crop in z. null = full range.
+
+positions_file: null         # Optional precomputed box-position cache.
+# null means derive positions from current dataset.
+
+restart: false               # Start a fresh run for a clean diagnostic comparison.
+
+file_path: "/model_best.pth" # Restart checkpoint path if restart=true.
+# Ignored when restart=false.
+
+
+# ============================================================
+# 4. Loss and physics
+# ============================================================
+
+loss: Ham_mom                # Use Hamiltonian + Momentum based physics loss.
+ham_mom_version: "default"   # Use the default combined loss wrapper.
+
+# ------------------------------------------------------------
+# 4.1 Improvement targets
+# ------------------------------------------------------------
+
+alpha_improve: 0.2           # Target relative improvement factor for Hamiltonian.
+  # Rough meaning: encourage Ham_pred to be below ~20%
+# of Ham_true in the relative-improvement branch.
+
+mom_alpha_improve: 0.3       # Target relative improvement factor for Momentum.
+  # Important change from your previous 0.1.
+  # 0.1 was too aggressive for the current boson-star setup.
+  # 0.3 is still meaningful, but much less likely to make
+# the optimizer give up on Mom.
+
+# ------------------------------------------------------------
+# 4.2 Top-level loss weights
+# ------------------------------------------------------------
+
+data_weight: 1e-5            # Weight of data-fidelity term.
+  # Reduced from 1e-4 to make data fitting secondary.
+  # The goal here is not to reproduce the raw target exactly,
+# but to obtain a more constraint-satisfying corrected state.
+
+rel_weight: 0.5              # Weight of relative-improvement term.
+# Lowered so the relative branch does not dominate too early.
+
+abs_weight: 2.0              # Weight of absolute-constraint term.
+  # Raised so the optimizer first focuses on reducing the
+# actual magnitude of constraint violations.
+
+mom_improve_weight: 5.0      # Extra Momentum emphasis inside the relative branch.
+# Increased from 2.0 because Mom was previously underweighted.
+
+mom_abs_weight: 5.0          # Extra Momentum emphasis inside the absolute branch.
+  # This is new in the patched version.
+# It prevents Hamiltonian from monopolizing the absolute term.
+
+use_grad_norm: false          # Enable gradient-based balancing between loss branches.
+  # Recommended for the patched multi-branch loss so that
+# one branch does not dominate merely because of scale.
+
+# ------------------------------------------------------------
+# 4.3 New stability knobs for the patched loss
+# ------------------------------------------------------------
+
+enable_loss_curriculum: false
+  # VERY IMPORTANT for this first diagnostic run.
+  # Disable automatic late-time reweighting of data/rel/abs.
+  # We want fixed loss rules so we can tell whether the new
+# loss itself improves Momentum behavior.
+
+data_charbonnier_eps: 1e-8   # Small epsilon for robust Charbonnier data penalty.
+# Helps avoid pure-MSE overreaction to a few large residuals.
+
+constraint_charbonnier_eps: 1e-8
+# Small epsilon for robust Charbonnier constraint penalty.
+
+ham_rel_floor_quantile: 0.05 # Robust floor for Hamiltonian relative term.
+  # Use the 5% quantile instead of min(true), which is much
+# more stable numerically.
+
+mom_rel_floor_quantile: 0.05 # Robust floor for Momentum relative term.
+# Again, 5% quantile is much safer than batch minimum.
+
+ham_rel_ref: 1e-4            # Reference scale for Hamiltonian relative weighting.
+# Ham typically lives around 1e-4 ~ 1e-3 in your runs.
+
+mom_rel_ref: 1e-6            # Reference scale for Momentum relative weighting.
+  # This is intentionally much smaller than ham_rel_ref because
+# Mom is usually much smaller in raw magnitude.
+
+ham_rel_power: 2.0           # Weight-growth exponent for large Hamiltonian points.
+# Softer than the old cubic weighting.
+
+mom_rel_power: 2.0           # Weight-growth exponent for large Momentum points.
+# Keep the same soft weighting for now.
+
+abs_scale_quantile: 0.75     # Use the 75% quantile to estimate robust absolute scale.
+# This avoids unstable scaling from extreme outliers.
+
+
+# ============================================================
+# 5. Mask
+# ============================================================
+
+use_channel_range_mask: false
+  # IMPORTANT for the first diagnostic run.
+  # Turn OFF the chi-based mask completely.
+  # We want to test whether the previous mask was accidentally
+# hiding regions important for Momentum correction.
+
+range_mask_min: 0.1          # Kept here only for future reuse if mask is re-enabled.
+range_mask_max: 1.0
+range_mask_channel: 0
+
+
+# ============================================================
+# 6. Optimizer and learning-rate schedule
+# ============================================================
+
+lr_adam: 0.00003             # Fixed AdamW learning rate for this diagnostic run.
+# Slightly smaller than your previous 5e-5 to improve stability.
+
+lr_bfgs: 0.1                 # Unused unless you explicitly switch optimizer logic.
+
+max_grad_norm: 500           # Gradient clipping threshold.
+# Keep unchanged unless you see obvious gradient explosions.
+
+train_ratio: 0.8             # Train/validation split ratio.
+
+u_exponent: 1                # Exponent used in the absolute-loss scaling logic.
+# Keep simple for now.
+
+lr_scheduler: fixed          # IMPORTANT for the first diagnostic run.
+  # Using fixed LR removes scheduler-related ambiguity.
+  # If the curve changes, we can attribute it more confidently
+# to the new loss instead of a scheduler effect.
+
+max_lr: 0.0005               # Not used by fixed scheduler, but kept for compatibility.
+base_lr: 0.00001             # Not used by fixed scheduler, but kept for compatibility.
+warmup_steps: 0              # No warmup.
+T_0: 4000                    # Not used by fixed scheduler.
+T_mult: 1.5                  # Not used by fixed scheduler.
+cycle_decay: 0.5             # Not used by fixed scheduler.
+eta_min: 0.00001             # Not used by fixed scheduler.
+decay_ratio: 0.1             # Not used by fixed scheduler.
+
+
+# ============================================================
+# 7. Model and interpolation
+# ============================================================
+
+kernel_size: 3               # 3D convolution kernel size.
+
+padding: "same"              # Same padding in Conv3d.
+
+nonlinearity: "relu"         # Activation function.
+# Keep unchanged for this diagnostic run.
+
+num_layers: 8                # Number of RCAB3D layers / depth of network.
+# Do not change model capacity yet. We first isolate loss effects.
+
+hidden_channels: 64          # Feature width.
+# Keep unchanged.
+
+norm_type: group             # Group normalization.
+norm_num_groups: 8           # Number of groups for GroupNorm.
+
+masking_percentage: 0        # No masking augmentation.
+mask_type: checkers          # Irrelevant when masking_percentage=0.
+
+downsample: 1                # No downsampling.
+align_corners: false         # Interpolation flag.
+model_dtype: float32         # Model precision.
+
+
+# ============================================================
+# 8. Sampling and chi Top-K
+# ============================================================
+
+sample_size: null            # Use all available boxes by default.
+sample_ratio: 1              # No stochastic box subsampling.
+
+use_chi_topk: false          # Do not restrict to chi-top boxes.
+chi_topk_k: 100              # Kept for compatibility only.
+
+
+# ============================================================
+# 9. Initialization and visualization
+# ============================================================
+
+init_method: "he"            # He initialization.
+# Good default for ReLU networks.
+
+output_layer_zero_init: false
+# Keep false for now.
+
+enable_constraint_visualization: false
+# Off for now. First priority is a clean training run.
+
+enable_constraint_loss_visualization: false
+constraint_loss_vis_every: 1
+constraint_loss_vis_num_boxes: 10
+constraint_loss_vis_use_loss_grad: false
+constraint_loss_vis_batch_size: 16
+
+
+# ============================================================
+# 10. Tail weighting
+# ============================================================
+
+tail_fraction: 0.1           # Fraction of worst-violation points considered as tail.
+tail_weight: 0.1             # Mild extra emphasis on tail.
+# Keep unchanged for the first run.
+
+
+# ============================================================
+# 11. Padding / device / dataloader
+# ============================================================
+
+padding_mode: "reflect"      # Padding mode for model / box operations.
+# Reflect padding is usually gentler than zero padding.
+
+gpu_mem_log_interval_s: 0.1  # GPU memory logging interval.
+constraint_compute_device: "cuda"
+# Compute constraints on GPU.
+
+num_workers: 4               # Dataloader workers.
+pin_memory: true             # Pin host memory for faster GPU transfer.
+persistent_workers: true     # Keep workers alive between epochs/loops.
+
+
+# ============================================================
+# 12. Neighbor update / ghost-zone handling
+# ============================================================
+
+context_ghost: 16            # Ghost-zone size.
+# Matches your current use and should not be changed yet.
+
+use_iterative_neighbor_update: true
+# Use iterative neighbor prediction/update.
+
+iterative_neighbor_update_blend: 1.0
+# Full use of updated neighbor values.
+
+iterative_neighbor_cache_on_cpu: true
+# Keep neighbor cache on CPU to reduce GPU memory pressure.
+
+reset_iterative_neighbor_cache_each_train_loop: true
+reset_iterative_neighbor_cache_each_val_loop: true
+
+iterative_neighbor_update_mode: synchronous
+  # Recommended for a clean first diagnostic run.
+  # Synchronous mode ensures every round uses a consistent
+# same-iteration state as much as possible.
+
+
+# ============================================================
+# 13. Live plot
+# ============================================================
+
+live_plot_enabled: true      # Keep live plotting on, because the main purpose of this
+# run is to inspect Ham/Mom curve behavior.
+
+live_plot_every: 25          # Plot update frequency.
+
+# run_dir: "XXX/AIxNR-Pathfinder/models/XXX"
+# Optional manual run directory if needed.
+
+
+# ============================================================
+# 14. Algebraic projections
+# ============================================================
+
+use_unit_det_projection: true
+# Enforce unit-determinant projection on conformal metric.
+
+use_traceless_projection: true
+  # Enforce traceless projection on A_ij.
+# Keep enabled; this is helpful and not the main suspect.
+
+
+# ============================================================
+# 15. Boson-star parameters
+# ============================================================
+
+variable_set: bosonstar      # IMPORTANT: use boson-star variable set.
+num_channels: 29             # Total number of channels for the boson-star setup.
+
+scalar_mass: 1.0             # Boson-star scalar mass.
+G_Newton: 1.0                # Newton constant in code units.
+
+
+# ============================================================
+# 16. Trainable variable selection
+# ============================================================
+
+enable_train_selected_vars: true
+  # Only selected channels are trainable.
+# Non-selected channels are clamped back to reference.
+
+train_variable_channel_indices:
+  [0, 1, 4, 6, 7, 8, 9, 10, 11, 12, 13, 27, 28]
+  # Train:
+  #   0   chi
+  #   1   h11
+  #   4   h22
+  #   6   h33
+  #   7   K
+  #   8   A11
+  #   9   A12
+  #   10  A13
+  #   11  A22
+  #   12  A23
+  #   13  A33
+  #   27  Pi_Re
+  #   28  Pi_Im
+  #
+  # Key change:
+  #   Pi_Re and Pi_Im are now trainable.
+  # This is strongly recommended because the boson-star
+  # Momentum constraint directly depends on matter momentum
+# source terms. If Pi is frozen, Mom is much harder to fix.
+
+
+# ============================================================
+# 17. Channel reference list
+# ============================================================
+#  0   chi
+#  1   h11
+#  2   h12
+#  3   h13
+#  4   h22
+#  5   h23
+#  6   h33
+#  7   K
+#  8   A11
+#  9   A12
+# 10   A13
+# 11   A22
+# 12   A23
+# 13   A33
+# 14   Theta
+# 15   Gamma1
+# 16   Gamma2
+# 17   Gamma3
+# 18   lapse
+# 19   shift1
+# 20   shift2
+# 21   shift3
+# 22   B1
+# 23   B2
+# 24   B3
+# 25   phi_Re
+# 26   phi_Im
+# 27   Pi_Re
+# 28   Pi_Im

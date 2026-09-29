@@ -1,0 +1,116 @@
+base_resolution: 32          # Base physical resolution used to compute oneoverdx
+
+# ==================== Steps & batch sizes ====================
+n_steps: 40000               # Total training steps
+batch_size: 128               # Train batch size
+val_batch_size: 128           # Validation batch size
+write_out_freq: 400           # Save checkpoint every N steps
+
+# ==================== Resolution & scaling ====================
+res_level: 4                 # GRChombo level (matches filenamesX level)
+scaling_factor: 0.00001       # Data scaling factor for numerical stability
+factor: 1                    # Super-resolution factor (matches model interpolation)
+
+# ==================== Data paths & restart ====================
+# filenamesX: "/home/nvme3n1/home_wangziding/HMZ/BinaryBlackHole/outputXdata_level5_step*.dat"
+
+filenamesX: "/work/home/boxuange/train_data/runs/D*/hdf5/BinaryBHChk_000000.3d.hdf5"
+#filenamesX: "/work/home/boxuange/test_data/runs/D*/hdf5/BinaryBHChk_000000.3d.hdf5"
+
+data_x_range: null           # Optional crop in X (None for full range)
+# data_y_range: [0, 31]      # Optional crop in Y
+# data_z_range: [0, 31]        # Optional crop in Z
+data_y_range: null
+data_z_range: null
+positions_file: null         # Optional precomputed box positions file
+
+# y_range: null
+# z_range: null
+# filenamesX: "/home/disk/HMZ/BinaryBlackHole/outputXdata_level{res_level}_step*.dat"
+# filenamesX: "/home/disk/HMZ/BinaryBlackHole/hdf5/outputXdata_level5_step0002.dat"
+# filenamesX: "/home/nvme3n1/home_wangziding/HMZ/IC_BH_32/runs/D60_V0.1_M0.4/hdf5/hdf5toDat/dat_output/level_8.dat"
+# filenames_check: "/home/disk/HMZ/BinaryBlackHole/data/outputXdata_level{res_level}_step*.dat"
+
+restart: False          # Resume from checkpoint
+file_path: "./models/model_best.pth"
+# ==================== Loss & physics ====================
+loss: Ham_mom                 # Loss type: Ham_mom / Ham / L1
+ham_mom_version: "default"   # Hamiltonian_and_momentum_loss version: default / test
+
+# Improvement-mode weights
+mom_alpha_improve: 0.01      # Mom improvement target
+alpha_improve: 0.01       # Ham improvement target
+data_weight: 1              # Data term weight (||pred - target||^2)
+rel_weight: 1               # Relative-improvement term weight
+abs_weight: 1                # Absolute-magnitude term weight
+mom_improve_weight: 1        # Relative weighting of Mom vs Ham in loss
+use_grad_norm: False         # Enable gradient-normalized loss balancing
+
+# ==================== Optimizer & LR schedule ====================
+lr_adam: 0.00005              # AdamW learning rate
+lr_bfgs: 0.1                  # BFGS learning rate (unused)
+max_grad_norm: 500            # Gradient clipping max norm (0 disables)
+train_ratio: 0.8              # Train/val split ratio
+u_exponent: 1                 # Exponent for absolute-loss scaling
+
+lr_scheduler: cosine          # Scheduler: cosine / onecycle / fixed / plateau
+max_lr: 0.00005                # Scheduler max LR
+base_lr: 0.000001              # Scheduler min/start LR
+warmup_steps: 0               # Warmup steps
+T_0: 4000                     # CosineAnnealingWarmRestarts initial period
+T_mult: 1.5                   # Period multiplier
+cycle_decay: 0.5              # Cycle decay factor
+eta_min: 0.00001              # Cosine minimum LR
+decay_ratio: 0.1              # Plateau decay ratio
+
+
+# ==================== Model & interpolation ====================
+kernel_size: 4                # 3D convolution kernel size
+padding: "same"               # Conv3d padding (fixed to "same" in code)
+nonlinearity: "relu"          # Activation: relu / gelu
+num_layers: 8                 # RCAB3D stack depth
+norm_type: group              # Normalization: group / none
+norm_num_groups: 8            # GroupNorm groups (fallbacks to 1 if not divisible)
+masking_percentage: 0         # Masking ratio (0 disables masking)
+mask_type: checkers           # Mask type: checkers / random
+downsample: 1                 # Downsample factor (input -> model input)
+align_corners: False          # Interp align_corners flag
+
+
+# ==================== Sampling & chi Top-K ====================
+sample_size: None               # Boxes sampled from dataX (None = all)
+sample_ratio: 1             # Resample ratio per step
+
+use_chi_topk: False           # Enable chi-based Top-K selection
+chi_topk_k: 100               # Top-K boxes per dat by chi
+
+
+# ==================== Initialization & visualization ====================
+init_method: "he"             # Init method: he / xavier / kaiming / orthogonal / conservative
+output_layer_zero_init: False # Force zero-init output layer
+enable_constraint_visualization: False  # Pre-train constraint visualization
+enable_constraint_loss_visualization: False
+constraint_loss_vis_every: 100
+constraint_loss_vis_num_boxes: 10
+constraint_loss_vis_use_loss_grad: False
+constraint_loss_vis_batch_size: 10
+
+# ==================== Tail weighting ====================
+tail_fraction: 0.1            # Tail fraction (e.g. 0.1 = top 10% violations)
+tail_weight: 0.1              # Extra tail loss weight
+
+# ==================== Tail weighting ====================
+tail_fraction: 0.1            # Tail fraction (e.g. 0.1 = top 10% violations)
+tail_weight: 0.1              # Extra tail loss weight
+
+padding_mode: "reflect"         # zeros / reflect / replicate / circular
+
+context_ghost: 16
+
+use_global_ctx: True
+global_ctx_downsample: 2
+
+# ====== 实时画图 ======
+live_plot_enabled: true
+live_plot_every: 100
+

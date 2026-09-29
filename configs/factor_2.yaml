@@ -1,0 +1,44 @@
+ADAMsteps: 2
+n_steps: 20000
+cosine_steps: 100
+batch_size: 35
+res_level: 8
+scaling_factor: 0.00001
+write_out_freq: 10
+# rescale factor
+factor: 2
+# Data Source
+# filenamesX: "/home/nvme3n1/home_wangziding/HMZ/BinaryBlackHole/outputXdata_level5_step*.dat"
+filenamesX: "/home/nvme3n1/home_wangziding/HMZ/IC_BH_64/dat/V0.0/D*_level_{res_level}.dat"
+# filenamesX: "/home/disk/HMZ/BinaryBlackHole/outputXdata_level{res_level}_step*.dat"
+# filenamesX: "/home/disk/HMZ/BinaryBlackHole/hdf5/outputXdata_level5_step0002.dat"
+filenames_check: "/home/disk/HMZ/BinaryBlackHole/data/outputXdata_level{res_level}_step*.dat"
+# Restarting
+restart: False
+file_path: "models_myself_IC/x1-lvl4-step500-sf1.0e-04- lossHam_mom-mp0ghots=0/model_epoch_counter_0000000399_data_time_1721913461.pth"
+lambda_fac: 0.0
+loss: Ham  # Options Ham_mom Ham L1
+lr_adam: 0.00005
+lr_bfgs: 0.1
+train_ratio: 0.8
+kernel_size: 4
+padding: "same"
+nonlinearity: "relu"  #'relu' or 'gelu'
+num_layers: 4
+masking_percentage: 0
+mask_type: checkers  # "checkers" or "random"
+downsample: 1  ## default one
+align_corners: False
+sample_size: 25
+sample_ratio: 0.8
+mask_threshold: 0.00000001
+# optimizer_type: AdamW
+loss_mode: logscale_dynamic
+mu: 0.8
+alpha: 0.01
+lr_scheduler: fixed
+max_lr: 0.000005
+base_lr: 0.000001
+warmup_steps: 0
+init_method: "he"                    # 初始化方法
+output_layer_zero_init: true         # 输出层零初始化

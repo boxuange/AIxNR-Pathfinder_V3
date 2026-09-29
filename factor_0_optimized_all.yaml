@@ -1,0 +1,687 @@
+# ============================================================
+# Boson-star config (complete, diagnostic-ready)
+# Compatible with the new unified loss code
+#
+# Design principle:
+#   - keep the successful boson-star strategy as much as possible
+#   - add the new unified-loss switches
+#   - keep the new Mom-component diagnostics available
+#   - reserve a config block for future component-wise Momentum loss
+#     without changing current boson-star behavior
+# ============================================================
+
+
+# ============================================================
+# 1. Training steps and batch sizes
+# ============================================================
+
+n_steps: 20000
+# Total outer training steps.
+# The standard run is now 20k outer steps.
+
+batch_size: 128
+# Training batch size.
+
+val_batch_size: 128
+# Validation batch size.
+
+validation_every: 1
+# Run a full validation sweep every N outer training steps.
+# The first resumed step and the final step are always validated.
+# Set to 1 to recover the previous behaviour (validate every outer step).
+
+neighbor_forward_batch_size: 128
+# Batch size used when forward-predicting neighboring boxes
+# for ghost-zone based constraint evaluation.
+
+write_out_freq: 500
+
+# model_best.pth is selected by a smoothed validation constraint score rather
+# than instantaneous training/validation loss.  The raw score is the worst of
+# Ham-L1, Ham-L2, Mom-L1 and Mom-L2, each normalized to its reference value,
+# followed by an EMA.  model_best.pth is not an optimizer-resume file.
+best_checkpoint_metric: constraint_four_metric_ema
+best_checkpoint_ema_beta: 0.98
+best_checkpoint_min_delta: 0.0
+# Save checkpoint every N steps.
+
+
+# ============================================================
+# 2. Resolution and scaling
+# ============================================================
+
+res_level: 4
+# GRChombo AMR level corresponding to the input HDF5 data.
+
+scaling_factor: 0.00001
+# Keep consistent with your successful boson-star setup.
+# In your code this multiplies the predicted residual correction.
+
+factor: 1
+# factor=1 means same-resolution correction / refinement,
+# not an upscaling task.
+
+# Short experiment/output directory name.
+# Results are written to models/<run_name>/.
+run_name: "smooth4_tau0p2"
+
+# Residual-block scaling ablation.
+# Keep the residual blocks at a fixed strength throughout the run so the
+# network itself does not change its effective residual amplitude with step.
+res_scale_mode: fixed
+res_scale_fixed: 1.0
+
+
+# ============================================================
+# 3. Data paths and restart
+# ============================================================
+
+filenamesX: "/home/disk/Bo-Xuan/D70_V0.4_A0.04/hdf5/ScalarField_000000.3d.hdf5"
+# Input boson-star HDF5 files.
+
+data_x_range: null
+data_y_range: null
+data_z_range: null
+# null = full range.
+
+positions_file: null
+# null means derive positions from current dataset.
+
+restart: false
+# Start a fresh run for a clean comparison.
+
+file_path: "model_best.pth"
+# Used only if restart=true.
+
+
+# ============================================================
+# 4. Physical system
+# ============================================================
+
+variable_set: bosonstar
+# IMPORTANT: use boson-star variable set.
+
+num_channels: 29
+# Total number of channels for the boson-star setup.
+
+scalar_mass: 1.0
+# Boson-star scalar mass.
+
+G_Newton: 1.0
+# Newton constant in code units.
+
+
+# ============================================================
+# 5. Loss and physics
+# ============================================================
+
+loss: Ham_mom
+# Hamiltonian + Momentum based physics loss.
+
+ham_mom_version: "default"
+# Default combined loss wrapper.
+
+
+# ------------------------------------------------------------
+# 5.0 Simplified four-diagnostic objective
+# ------------------------------------------------------------
+
+constraint_objective: "balanced_smoothmax"
+# Active physics objective:
+#   H_L1 / H_L1(ref), H_L2 / H_L2(ref),
+#   M_L1 / M_L1(ref), M_L2 / M_L2(ref)
+# combined with one smooth maximum.  No hand-set H/M or L1/L2 weights.
+
+constraint_smoothmax_tau: 0.20
+# Smooth-max temperature.  Smaller values approach a hard maximum;
+# 0.20 keeps the objective smooth while emphasizing the worst diagnostic.
+
+constraint_ratio_eps: 1e-30
+# Numerical floor used only in the dimensionless reference ratios.
+
+
+# ------------------------------------------------------------
+# 5.1 Weak data-fidelity anchor
+# ------------------------------------------------------------
+
+data_weight: 1e-5
+# Preserve the existing weak proximity anchor so the corrected state stays
+# close to the reference NR state.  It is not part of the adaptive physics
+# balancing and is not reweighted by GradNorm.
+
+use_consistent_masked_data_loss: true
+# Use the same masked DataLoss definition in train/validation paths.
+
+data_charbonnier_eps: 1e-8
+# Existing robust data-anchor epsilon; unchanged in this first clean test.
+
+
+# ------------------------------------------------------------
+# 5.2 Stability / ablation controls
+# ------------------------------------------------------------
+
+use_grad_norm: false
+# Deliberately disabled for the new objective.  The smooth maximum already
+# reallocates weight among the four normalized diagnostics.  Keeping GradNorm
+# off avoids adding a second competing adaptive controller.
+
+enable_loss_curriculum: false
+# The old rel/abs curriculum is incompatible with the simplified objective.
+
+auto_disable_data_term: false
+# Never remove the field-space proximity anchor during training.
+
+
+# ------------------------------------------------------------
+# 5.4 Reserved: component-wise Momentum loss controls
+# ------------------------------------------------------------
+# IMPORTANT:
+# The current code version does NOT yet consume these parameters.
+# They are kept here only as a reserved config structure for the
+# next step (component-wise Mom loss).
+#
+# Since your current boson-star setup already works very well,
+# these are intentionally left as comments / placeholders.
+# When step 2 is implemented, these parameters can be activated
+# by uncommenting them.
+
+# mom_component_mode: "split"
+# Planned options:
+#   - "combined" : current behavior, use a single combined Mom loss
+#   - "split"    : compute Mom_x / Mom_y / Mom_z separately
+
+# mom_component_abs_weights: [1.0, 1.0, 1.0]
+# Planned meaning:
+#   absolute-loss weights for [Mom_x, Mom_y, Mom_z]
+# Default reserved values are equal because we do NOT want to
+# perturb the successful boson-star baseline yet.
+
+# mom_component_rel_weights: [1.0, 1.0, 1.0]
+# Planned meaning:
+#   relative-loss weights for [Mom_x, Mom_y, Mom_z]
+
+# mom_component_alpha_improve: [0.3, 0.3, 0.3]
+# Planned meaning:
+#   relative-improvement targets for [Mom_x, Mom_y, Mom_z]
+# Default reserved values match the current boson-star Mom target style.
+
+# mom_component_rel_ref: [1e-6, 1e-6, 1e-6]
+# Planned meaning:
+#   relative reference scales for [Mom_x, Mom_y, Mom_z]
+
+# mom_component_rel_power: [2.0, 2.0, 2.0]
+# Planned meaning:
+#   relative weighting powers for [Mom_x, Mom_y, Mom_z]
+
+
+# ============================================================
+# 6. Mask
+# ============================================================
+
+use_hdf5_percentile_mask: false
+# IMPORTANT:
+# For this boson-star baseline, do not exclude any percentile region.
+
+hdf5_percentile_exclude_lowest_frac: 0.0
+# Irrelevant when use_hdf5_percentile_mask=false.
+
+hdf5_percentile_channel: 0
+# Kept for compatibility.
+
+hdf5_percentile_use_abs: false
+# Kept for compatibility.
+
+use_hdf5_range_mask: false
+# IMPORTANT:
+# Do not use range mask in this baseline.
+
+range_mask_min: 0.1
+range_mask_max: 1.0
+range_mask_channel: 0
+# Kept for future reuse if range mask is enabled later.
+
+hdf5_mask_combine_mode: and
+# Combination mode if multiple HDF5 masks are enabled later.
+
+
+# ============================================================
+# 7. Optimizer and learning-rate schedule
+# ============================================================
+
+lr_adam: 0.00005    # for cos upper bound
+# Fixed AdamW learning rate for this diagnostic run.
+
+lr_bfgs: 0.1
+# Unused unless you explicitly switch optimizer logic.
+
+max_grad_norm: 500
+# Gradient clipping threshold.
+
+train_ratio: 0.8
+# Train/validation split ratio.
+
+u_exponent: 1
+# Exponent used in absolute-loss scaling logic.
+
+lr_scheduler: cosine_hold
+# Monotonic cosine decay with no restart.  Decay for 18k outer steps,
+# then hold the floor LR for the final 2k fine-tuning steps.
+
+max_lr: 0.00005      # kept consistent with lr_adam; used by other schedulers
+base_lr: 0.00001
+warmup_steps: 0
+cosine_decay_steps: 18000
+eta_min: 0.000002
+
+# Legacy cosine/warm-restart knobs retained for config compatibility only;
+# they are not used by lr_scheduler: cosine_hold.
+T_0: 20000
+T_mult: 1.0
+cycle_decay: 1.0
+decay_ratio: 0.1
+
+
+# ============================================================
+# 8. Model and interpolation
+# ============================================================
+
+kernel_size: 3
+# 3D convolution kernel size.
+
+padding: "same"
+# Same padding in Conv3d.
+
+nonlinearity: "relu"
+# Activation function.
+
+num_layers: 8
+# Depth of network.
+
+hidden_channels: 64
+# Feature width.
+
+norm_type: group
+# Group normalization.
+
+norm_num_groups: 8
+# Number of groups for GroupNorm.
+
+masking_percentage: 0
+# No masking augmentation.
+
+mask_type: checkers
+# Irrelevant when masking_percentage=0.
+
+downsample: 1
+# No downsampling.
+
+align_corners: false
+# Interpolation flag.
+
+model_dtype: float64
+# The original successful stable run actually instantiated the CNN in torch.double.
+# Keep the entire learned correction network in FP64 for NR-sensitive training.
+require_fp64_model: true
+# Model precision.
+
+
+# ============================================================
+# 9. Sampling and chi Top-K
+# ============================================================
+
+sample_size: null
+# Use all available boxes by default.
+
+sample_ratio: 1
+# No stochastic box subsampling.
+
+use_chi_topk: false
+# Do not restrict to chi-top boxes.
+
+chi_topk_k: 100
+# Compatibility field only.
+
+
+# ============================================================
+# 10. Initialization and visualization
+# ============================================================
+
+init_method: "he"
+# He initialization.
+
+output_layer_zero_init: false
+# Keep false.
+
+enable_constraint_visualization: false
+# Off for now.
+
+enable_constraint_loss_visualization: false
+constraint_loss_vis_every: 1
+constraint_loss_vis_num_boxes: 10
+constraint_loss_vis_use_loss_grad: false
+constraint_loss_vis_batch_size: 16
+# Visualization machinery kept off for a clean run.
+
+# The old interpolation_3d_step_*.png and
+# interpolation_comparison_step_*.png figures are not useful for factor=1
+# constraint-correction training, so do not generate them.
+enable_interpolation_visualization: false
+
+
+# ============================================================
+# 11. Tail weighting
+# ============================================================
+
+tail_fraction: 0.1
+# Fraction of worst-violation points treated as tail.
+
+tail_weight: 0.1
+# Mild extra emphasis on tail.
+# Keep unchanged because your boson-star setup behaved well with it.
+
+
+# ============================================================
+# 12. Padding / device / dataloader
+# ============================================================
+
+padding_mode: "reflect"
+# Reflect padding is usually gentler than zero padding.
+
+enable_gpu_mem_tb_logger: false
+# TensorBoard GPU-memory polling. Keep off for production training.
+
+enable_gpu_mem_csv_logger: false
+# Detailed GPU-memory CSV profiling. This logger calls torch.cuda.synchronize(),
+# so keep it off unless you are explicitly profiling memory usage.
+
+gpu_mem_log_interval_s: 0.1
+# Polling interval used only when enable_gpu_mem_tb_logger=true.
+
+constraint_compute_device: "cuda"
+# Compute constraints on GPU.
+
+num_workers: 0
+# Dataloader workers.
+
+pin_memory: false
+# Pin host memory for faster GPU transfer.
+
+persistent_workers: false
+# Keep workers alive between loops.
+
+
+# ============================================================
+# 13. Neighbor update / ghost-zone handling
+# ============================================================
+
+context_ghost: 16
+# Ghost-zone size.
+
+use_iterative_neighbor_update: true
+# Match the original stable path: reuse the iterative neighbour-state mechanism
+# within each train/validation loop, with caches reset at the loop boundary.
+# This intentionally favours behavioural continuity over the newer simplified path.
+# The predictions
+# written at the end of the loop were discarded before the next loop.
+# Turning this off removes cache copies / CPU transfers without changing the
+# effective neighbour inputs of that previous configuration.
+
+iterative_neighbor_update_blend: 1.0
+# Used only if iterative neighbour updates are re-enabled later.
+
+iterative_neighbor_cache_on_cpu: true
+# Used only if iterative neighbour updates are re-enabled later.
+
+reset_iterative_neighbor_cache_each_train_loop: true
+reset_iterative_neighbor_cache_each_val_loop: true
+
+iterative_neighbor_update_mode: synchronous
+# Retained for reproducibility if iterative neighbour updates are re-enabled.
+
+
+# ============================================================
+# 14. Live plot
+# ============================================================
+
+live_plot_enabled: true
+# Keep live plotting on.
+
+live_plot_every: 25
+# Plot update frequency.
+# In addition to ham_l2_live.png / mom_l2_live.png, the code now writes
+# ham_l2_live_log.png / mom_l2_live_log.png with logarithmic y axes.
+
+
+# ============================================================
+# 15. Automatic best-model HDF5 export after training
+# ============================================================
+
+enable_final_best_inference: true
+# After training (or an internal early-stop), load model_best.pth, infer the
+# single input HDF5, write a repaired HDF5, and recompute full-HDF5 L1/L2
+# Hamiltonian and Momentum constraints.
+
+final_inference_mode: exact_valloop_write
+# Match the native validation-loop box/input/postprocess convention as closely
+# as possible before stitching the prediction back into one HDF5 state.
+
+final_inference_device: "cuda:0"
+# For the current one-GPU run. Change if the training job uses another device.
+
+final_inference_enable_boxwise_diagnostic: false
+final_inference_enable_interface_diagnostic: false
+# The requested final report is the independently recomputed full-HDF5 L1/L2
+# comparison. Keep the extra diagnostics off to reduce end-of-run overhead.
+
+final_inference_save_constraint_arrays_npz: false
+
+# IMPORTANT: keep this false.  The HDF5 valid/effective mask is used only for
+# reporting constraint statistics.  Cells outside that mask may still be
+# required as fourth-order finite-difference stencil support, so replacing
+# their predictions with original values corrupts the repaired field near the
+# mask boundary.
+final_inference_apply_hdf5_effective_mask_to_write: false
+
+final_inference_boxwise_batch_size: 8
+final_inference_boxwise_diagnostic_batch_size: 32
+final_inference_strict: false
+# If the post-training export fails, preserve the completed training job and
+# print a traceback instead of discarding the run.
+
+
+# ============================================================
+# 16. Algebraic projections
+# ============================================================
+
+use_unit_det_projection: true
+# Enforce unit-determinant projection on conformal metric.
+
+use_traceless_projection: true
+# Enforce traceless projection on A_ij.
+
+
+# ============================================================
+# THREE-LAYER CHANNEL ARCHITECTURE
+# ============================================================
+# Layer 1: full state.  num_channels=29 above remains the complete boson-star
+# NR state used by HDF5 I/O, algebraic projections and constraint evaluation.
+#
+# Layer 2: network-visible context.  Only these 18 variables enter the CNN
+# head.  A visible variable may still be frozen against learned correction.
+network_input_variables:
+  - chi
+  - h11
+  - h12
+  - h13
+  - h22
+  - h23
+  - h33
+  - K
+  - A11
+  - A12
+  - A13
+  - A22
+  - A23
+  - A33
+  - phi_Re
+  - phi_Im
+  - Pi_Re
+  - Pi_Im
+
+# Layer 3: learned correction space.  The CNN tail emits only these 13
+# residual corrections; all other full-state variables receive no learned
+# network correction.
+enable_train_selected_vars: true
+trainable_correction_variables:
+  - chi
+  - h11
+  - h22
+  - h33
+  - K
+  - A11
+  - A12
+  - A13
+  - A22
+  - A23
+  - A33
+  - Pi_Re
+  - Pi_Im
+
+# Require every corrected variable to be visible to the CNN.  Set this false
+# only for a deliberate ablation in which the network predicts a correction to
+# a variable that it is not allowed to inspect.
+require_trainable_channels_visible: true
+
+# True architecture-level freezing: 18 visible inputs -> hidden trunk ->
+# 13 correction outputs, then scatter those 13 residuals back into the full
+# 29-channel state.
+compact_trainable_tail: true
+
+# ============================================================
+# 18. Channel reference list for variable_set = bosonstar
+# ============================================================
+#  0   chi
+#  1   h11
+#  2   h12
+#  3   h13
+#  4   h22
+#  5   h23
+#  6   h33
+#  7   K
+#  8   A11
+#  9   A12
+# 10   A13
+# 11   A22
+# 12   A23
+# 13   A33
+# 14   Theta
+# 15   Gamma1
+# 16   Gamma2
+# 17   Gamma3
+# 18   lapse
+# 19   shift1
+# 20   shift2
+# 21   shift3
+# 22   B1
+# 23   B2
+# 24   B3
+# 25   phi_Re
+# 26   phi_Im
+# 27   Pi_Re
+# 28   Pi_Im
+# ============================================================
+# 19. Performance optimisation (physics-preserving where noted)
+# ============================================================
+
+# Keep the original random mini-batch sampling. Spatial batching is faster,
+# but it changes the SGD sample correlations and is therefore disabled in the
+# stable reference configuration.
+spatial_batching: false
+spatial_batch_seed: 3
+
+# Dormant legacy GradNorm settings.  They are ignored while use_grad_norm=false
+# and are retained only so an old loss ablation can be reproduced without
+# reconstructing the previous configuration.
+grad_norm_parameter_scope: last_block_tail
+grad_norm_update_every: 5
+grad_norm_alpha: 0.5
+grad_norm_multiplier_min: 0.5
+grad_norm_multiplier_max: 2.0
+grad_norm_ema_beta: 0.95
+
+# Compute only the first/second derivatives actually used by Ham/Mom.
+# d1: chi,h,K,A,Gamma,(phi_Re,phi_Im); d2: chi,h only.
+use_sparse_constraint_derivatives: false
+
+# Low-overhead timing: CUDA events around stages, one synchronisation only at
+# the end of sampled profiling batches. Results are written to the run folder.
+profile_training_stages: true
+profile_warmup_batches: 2
+profile_every_batches: 10
+profile_max_batches: 30
+
+# Allow NCCL to use GPU peer-to-peer links when the server topology supports
+# them. NCCL will still choose a valid fallback when direct P2P is unavailable.
+NCCL_P2P_DISABLE: 0
+NCCL_ASYNC_ERROR_HANDLING: 1
+
+# Keep the optimizer implementation conservative while diagnosing the loss
+# trajectory.  Fused AdamW can be re-enabled after the stable baseline is
+# reproduced.
+adamw_fused: false
+adamw_foreach: false
+
+# ============================================================
+# 20. Aggressive A800 performance path
+# ============================================================
+
+# All DDP ranks share the one-time reference-constraint precomputation.
+ddp_parallel_constraint_cache: true
+
+# Keep reference boxes and cached Ham/Mom/masks on each A800 when they fit.
+# The code falls back to CPU-backed tensors if allocation runs out of memory.
+resident_training_tensors_on_gpu: true
+
+# Predict center boxes and their unique halo neighbours in one extended batch.
+unified_center_neighbor_forward: false
+unified_forward_batch_size: 0   # 0 = all unique boxes required by this mini-batch
+neighbor_requires_grad: true
+neighbor_checkpoint: true       # Match the original stable training path.
+
+# Avoid forced CUDA synchronisation for TensorBoard/W&B every mini-batch.
+train_scalar_log_every: 20
+
+# Deterministic diagnostic settings.  Do not let TF32/cuDNN algorithm
+# selection obscure whether the loss/scheduler changes fixed the trajectory.
+# Constraint evaluation remains FP64.
+cudnn_deterministic: true
+cudnn_benchmark: false
+allow_tf32: false
+float32_matmul_precision: high
+
+# Legacy startup sweeps duplicated work and are disabled.
+build_legacy_loss_init_data: false
+enable_initial_prediction_diagnostics: false
+log_grad_bins: false
+
+# DataLoader worker/pinning settings above are set to 0/false because the
+# optimized path keeps field/cache tensors resident on the GPU.
+
+# Precision-critical baseline: no AMP/autocast.  CNN weights, activations,
+# residual addition and GR constraint path are all kept in FP64.
+cnn_amp_bfloat16: false
+
+# ============================================================
+# DDP startup / diagnostics (stable-v4)
+# ============================================================
+# Each torchrun rank reads the HDF5 independently.  This avoids file-cache
+# synchronisation entirely; the HDF5 is small enough that startup I/O is not a
+# training bottleneck.
+ddp_backend: nccl
+ddp_init_method: env://
+ddp_timeout_min: 30
+ddp_serialize_data_load: false
+ddp_shared_fs: false
+NCCL_ASYNC_ERROR_HANDLING: 1
+# Set true temporarily if a future run stalls; every barrier will print rank/tag.
+ddp_debug_barriers: false
