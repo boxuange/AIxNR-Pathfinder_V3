@@ -1,15 +1,36 @@
-"""Bounded gradient-based balancing for composite physics losses.
+"""Utility for instantaneous gradient-based loss normalization.
 
-The original AIxNR helper used instantaneous inverse-gradient weights,
-``w_i \\propto 1 / ||\\nabla L_i||``.  That can be useful for preventing one
-branch from dominating, but near a good minimum a temporarily small gradient
-can make one branch acquire a very large relative weight and kick the model
-out of its current basin.
+This module implements a lightweight version of gradient normalization for
+combining multiple loss components (e.g. data / relative / absolute) by
+normalizing their gradient magnitudes with respect to a shared set of
+parameters. It follows the high-level spirit of GradNorm (Chen et al.,
+ICML 2018) but does *not* introduce additional learnable weights; instead,
+it rescales losses on-the-fly based on current gradient norms.
 
-This module instead computes *bounded correction multipliers* around unity.
-The fixed physics coefficients (data / relative / absolute / Momentum weights)
-remain authoritative; gradient balancing only makes a limited correction to
-those coefficients.
+Typical usage (inside a training step)::
+
+    from NumRelSR.utils.gradient_normalization import gradient_normalized_loss
+
+    # Forward
+    y_pred = net(X)
+    L_data = data_loss_fn(y_pred, y_true)
+    L_rel  = rel_loss_fn(...)
+    L_abs  = abs_loss_fn(...)
+
+    # Choose a small shared-parameter set, e.g. last shared layer
+    shared_params = list(net.shared.parameters())
+
+    L_total, weights, grad_norms = gradient_normalized_loss(
+        losses=[L_data, L_rel, L_abs],
+        shared_parameters=shared_params,
+    )
+
+    optimizer.zero_grad()
+    L_total.backward()
+    optimizer.step()
+
+The returned ``weights`` and ``grad_norms`` can be logged to TensorBoard or
+wandb for analysis.
 """
 
 from typing import Sequence, Tuple
@@ -19,139 +40,123 @@ import torch.distributed as dist
 from torch import nn
 
 
-def _ddp_average_finite(values: torch.Tensor) -> torch.Tensor:
-    """Average finite scalar entries across DDP ranks, preserving ``inf`` for missing entries."""
-    if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
-        return values
-
-    finite = torch.isfinite(values)
-    safe = torch.where(finite, values, torch.zeros_like(values))
-    counts = finite.to(dtype=values.dtype)
-    dist.all_reduce(safe, op=dist.ReduceOp.SUM)
-    dist.all_reduce(counts, op=dist.ReduceOp.SUM)
-    return torch.where(
-        counts > 0,
-        safe / torch.clamp_min(counts, 1.0),
-        torch.full_like(safe, float("inf")),
-        )
-
-
-def gradient_balance_multipliers(
+def gradient_normalized_loss(
         losses: Sequence[torch.Tensor],
         shared_parameters: Sequence[nn.Parameter],
-        *,
-        alpha: float = 0.5,
-        multiplier_min: float = 0.5,
-        multiplier_max: float = 2.0,
-        eps: float = 1e-12,
+        eps: float = 1e-8,
         min_grad_norm: float = 1e-12,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Measure branch gradients and return bounded multiplicative corrections.
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Combine multiple scalar losses via instantaneous gradient normalization.
 
-    For branch ``i`` with gradient norm ``G_i`` we form
+    This function computes per-loss gradient norms with respect to a set of
+    shared parameters, uses their inverses to form normalized weights, and
+    returns the weighted sum as the combined loss. It is a simplified,
+    *non-learned* variant of GradNorm that is suitable for scenarios where
+    we only want to match gradient magnitudes between several loss
+    components.
 
-    ``m_i = (mean(G) / (G_i + eps))**alpha``
+    Args:
+        losses:
+            Iterable of scalar tensors (each must have ``requires_grad=True``),
+            e.g. ``[L_data, L_rel, L_abs]``.
+        shared_parameters:
+            Iterable of parameters w.r.t. which gradient norms are measured,
+            typically chosen as the last shared layer of the network to
+            reduce compute.
+        eps:
+            Small constant for numerical stability when computing norms and
+            inverses.
+        min_grad_norm:
+            Clamp value for gradient norms to avoid extremely small values
+            leading to huge inverse weights.
 
-    followed by clipping to ``[multiplier_min, multiplier_max]`` and a final
-    normalization so that active multipliers have mean one.  The returned
-    multipliers are detached constants; callers may additionally smooth them
-    in time (EMA) before applying them to the fixed loss coefficients.
-
-    Importantly, ``losses`` should be the *unweighted physical branches*.
-    This preserves externally specified coefficients such as ``rel_weight``
-    and ``mom_abs_weight`` instead of cancelling them through inverse-gradient
-    normalization.
+    Returns:
+        combined_loss:
+            Scalar tensor equal to ``sum_i w_i * L_i``.
+        weights:
+            1D tensor of shape ``(K,)`` with the effective weights ``w_i``
+            (sum to 1). Detached from the graph, suitable for logging.
+        grad_norms:
+            1D tensor of shape ``(K,)`` with the raw L2 gradient norms for
+            each loss component (on the same device/dtype as ``losses[0]``).
     """
     if len(losses) == 0:
-        raise ValueError("gradient_balance_multipliers: 'losses' must be non-empty")
-    if alpha < 0.0:
-        raise ValueError(f"alpha must be non-negative, got {alpha}")
-    if multiplier_min <= 0.0 or multiplier_max <= 0.0:
-        raise ValueError("GradNorm multipliers must be positive")
-    if multiplier_min > multiplier_max:
-        raise ValueError(
-            f"multiplier_min={multiplier_min} exceeds multiplier_max={multiplier_max}"
-        )
+        raise ValueError("gradient_normalized_loss: 'losses' must be non-empty")
 
     device = losses[0].device
     dtype = losses[0].dtype
-    grad_norms_list = []
+    K = len(losses)
 
-    for loss in losses:
-        if loss.dim() != 0:
+    grad_norms_list = []
+    has_any_grad = []
+
+    # 1) Compute gradient norms for each loss w.r.t. shared_parameters
+    for L in losses:
+        if L.dim() != 0:
             raise ValueError("Each loss in 'losses' must be a scalar tensor")
 
         grads = torch.autograd.grad(
-            loss,
+            L,
             shared_parameters,
             retain_graph=True,
             create_graph=False,
             allow_unused=True,
         )
 
-        sq_sum = torch.zeros((), device=device, dtype=dtype)
+        sq_sum = torch.tensor(0.0, device=device, dtype=dtype)
         found_grad = False
-        for grad in grads:
-            if grad is None or grad.numel() == 0:
+        for g in grads:
+            if g is None:
+                continue
+            if g.numel() == 0:
                 continue
             found_grad = True
-            sq_sum = sq_sum + grad.pow(2).sum()
+            sq_sum = sq_sum + g.pow(2).sum()
 
-        if found_grad:
-            norm = torch.sqrt(sq_sum + eps)
-            norm = torch.clamp(norm, min=min_grad_norm)
-            grad_norms_list.append(norm)
-        else:
+        if not found_grad:
+            # No gradient contribution from this loss -> mark as inf so that
+            # its inverse weight becomes zero in the next step.
             grad_norms_list.append(torch.tensor(float("inf"), device=device, dtype=dtype))
+            has_any_grad.append(False)
+        else:
+            gn = torch.sqrt(sq_sum + eps)
+            gn = torch.clamp(gn, min=min_grad_norm)
+            grad_norms_list.append(gn)
+            has_any_grad.append(True)
 
-    grad_norms = torch.stack(grad_norms_list)
-    grad_norms = _ddp_average_finite(grad_norms)
+    grad_norms = torch.stack(grad_norms_list)  # shape: (K,)
 
-    with torch.no_grad():
+    # In DDP use the same balancing weights on every rank.  Only K scalars are
+    # communicated, and with grad_norm_update_every>1 this happens infrequently.
+    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
         finite = torch.isfinite(grad_norms)
-        finite_count = finite.to(dtype=dtype).sum()
-        safe_sum = torch.where(finite, grad_norms, torch.zeros_like(grad_norms)).sum()
-        mean_grad = safe_sum / torch.clamp_min(finite_count, 1.0)
-
-        candidate = torch.pow(
-            mean_grad / torch.clamp_min(grad_norms, eps),
-            float(alpha),
+        safe = torch.where(finite, grad_norms, torch.zeros_like(grad_norms))
+        counts = finite.to(dtype=grad_norms.dtype)
+        dist.all_reduce(safe, op=dist.ReduceOp.SUM)
+        dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+        grad_norms = torch.where(
+            counts > 0,
+            safe / torch.clamp_min(counts, 1.0),
+            torch.full_like(safe, float("inf")),
             )
-        candidate = torch.clamp(candidate, min=multiplier_min, max=multiplier_max)
-        raw = torch.where(finite, candidate, torch.ones_like(candidate))
 
-        # Keep the balancing operation centered around one so that it does
-        # not globally rescale the effective learning rate.
-        active_sum = torch.where(finite, raw, torch.zeros_like(raw)).sum()
-        active_mean = active_sum / torch.clamp_min(finite_count, 1.0)
-        normalized = raw / torch.clamp_min(active_mean, eps)
-        raw = torch.where(finite, normalized, torch.ones_like(normalized))
-        raw = torch.clamp(raw, min=multiplier_min, max=multiplier_max)
+    # 2) Convert gradient norms to inverse weights, ignoring no-grad entries
+    with torch.no_grad():
+        finite_mask = torch.isfinite(grad_norms)
+        inv = torch.zeros_like(grad_norms)
+        inv[finite_mask] = 1.0 / (grad_norms[finite_mask] + eps)
+        inv_sum = inv.sum()
+        # Device-side branch avoids a CUDA synchronisation at every GradNorm
+        # refresh. In the degenerate case use uniform weights.
+        normalized = inv / torch.clamp_min(inv_sum, eps)
+        uniform = torch.ones_like(inv) / float(K)
+        weights = torch.where(inv_sum > 0, normalized, uniform)
 
-    return raw.detach(), grad_norms.detach()
+    weights_detached = weights.detach()
 
+    # 3) Form the combined loss using detached weights (constants for backward)
+    combined = torch.zeros((), device=device, dtype=dtype)
+    for w, L in zip(weights_detached, losses):
+        combined = combined + w * L
 
-# Backward-compatible name retained for any external scripts.  It now uses
-# bounded multipliers around unity rather than unconstrained inverse weights.
-def gradient_normalized_loss(
-        losses: Sequence[torch.Tensor],
-        shared_parameters: Sequence[nn.Parameter],
-        eps: float = 1e-12,
-        min_grad_norm: float = 1e-12,
-        alpha: float = 0.5,
-        multiplier_min: float = 0.5,
-        multiplier_max: float = 2.0,
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    multipliers, grad_norms = gradient_balance_multipliers(
-        losses,
-        shared_parameters,
-        alpha=alpha,
-        multiplier_min=multiplier_min,
-        multiplier_max=multiplier_max,
-        eps=eps,
-        min_grad_norm=min_grad_norm,
-    )
-    combined = torch.zeros((), device=losses[0].device, dtype=losses[0].dtype)
-    for multiplier, loss in zip(multipliers, losses):
-        combined = combined + multiplier * loss
-    return combined, multipliers, grad_norms
+    return combined, weights_detached, grad_norms

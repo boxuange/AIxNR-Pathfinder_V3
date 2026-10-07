@@ -1970,11 +1970,7 @@ def main():
                 mom_alpha_improve=mom_alpha_improve,
                 mom_improve_weight=mom_improve_weight,
                 use_grad_norm=config.get("use_grad_norm", False),
-                grad_norm_update_every=int(config.get("grad_norm_update_every", 5)),
-                grad_norm_alpha=float(config.get("grad_norm_alpha", 0.5)),
-                grad_norm_multiplier_min=float(config.get("grad_norm_multiplier_min", 0.5)),
-                grad_norm_multiplier_max=float(config.get("grad_norm_multiplier_max", 2.0)),
-                grad_norm_ema_beta=float(config.get("grad_norm_ema_beta", 0.95)),
+                grad_norm_update_every=int(config.get("grad_norm_update_every", 1)),
                 variable_set=variable_set,
                 scalar_mass=scalar_mass,
                 G_Newton=G_Newton,
@@ -2112,6 +2108,14 @@ def main():
     best_checkpoint_metric = str(config.get("best_checkpoint_metric", "constraint_ema")).strip().lower()
     best_checkpoint_ema_beta = float(config.get("best_checkpoint_ema_beta", 0.98))
     best_checkpoint_min_delta = float(config.get("best_checkpoint_min_delta", 0.0))
+    save_dual_best_checkpoints = bool(config.get("save_dual_best_checkpoints", False))
+    best_valloss_checkpoint_min_delta = float(config.get("best_valloss_checkpoint_min_delta", 0.0))
+    # V2-style selector tracked independently from early-stopping state so the
+    # V3 constraint selector and raw validation-loss selector can be compared
+    # on the exact same optimization trajectory.
+    best_valloss_checkpoint_loss = (
+        float(best_val_loss_from_ckpt) if best_val_loss_from_ckpt is not None else float("inf")
+    )
     if not (0.0 <= best_checkpoint_ema_beta < 1.0):
         raise ValueError(
             f"best_checkpoint_ema_beta must be in [0,1), got {best_checkpoint_ema_beta}"
@@ -2722,6 +2726,28 @@ def main():
                     epochs_no_improve = 0
                 else:
                     epochs_no_improve += 1
+
+                # Optional second selector: save the V2-style best validation
+                # loss checkpoint without changing training or the V3
+                # constraint-based model_best.pth selector.
+                if (
+                        save_dual_best_checkpoints
+                        and avg_loss_val < best_valloss_checkpoint_loss - best_valloss_checkpoint_min_delta
+                ):
+                    best_valloss_checkpoint_loss = float(avg_loss_val)
+                    state_dict_valloss = net.module.state_dict() if use_ddp else net.state_dict()
+                    ckpt_best_valloss = {
+                        'state_dict': state_dict_valloss,
+                        'step': i,
+                        'config': config,
+                        'time': time_stamp,
+                        'best_val_loss': best_valloss_checkpoint_loss,
+                        'selector': 'raw_validation_loss',
+                    }
+                    torch.save(
+                        ckpt_best_valloss,
+                        f"{folder_name}/model_best_valloss.pth",
+                    )
 
                 checkpoint_score_raw = float(avg_loss_val)
                 checkpoint_score = checkpoint_score_raw

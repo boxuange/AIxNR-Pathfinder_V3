@@ -1,10 +1,10 @@
 """Constraint-aware loss for Hamiltonian and Momentum constraints.
 
-The active balanced objective compares four dimensionless diagnostics -- Hamiltonian
-and Momentum L1/L2 ratios relative to the reference state -- and combines them with
-a smooth maximum.  A weak data-fidelity anchor keeps the corrected state near the
-reference state.  The historical relative/absolute objective is retained only for
-backward compatibility.
+For the V3-V2loss baseline, the active ``legacy`` path reproduces the successful
+V2 local relative-improvement + absolute-constraint objective together with the
+original instantaneous inverse-gradient GradNorm.  The V3 balanced smooth-max
+objective is retained as an optional ablation path, but is not active in the supplied
+configuration.
 
 All computations assume input tensors are laid out as (B, C, D, H, W) before
 being internally rearranged to (B, D, H, W, C) for geometry/constraint ops.
@@ -21,7 +21,7 @@ from typing import Optional, Sequence
 import numpy as np
 import torch.nn as nn
 from NumRelSR.utils import compute_constraints_physical_region, crop_data_to_physical_region
-from NumRelSR.utils.gradient_normalization import gradient_balance_multipliers
+from NumRelSR.utils.gradient_normalization import gradient_normalized_loss
 from NumRelSR.utils.grad_bins_plot import plot_grad_bin_statistics
 from .data_loss import DataLoss
 from .rel_loss import RelativeImprovementLoss
@@ -111,9 +111,9 @@ class Hamiltonian_and_momentum_loss(nn.Module):
         self.mom_improve_weight = float(mom_improve_weight)
         self.use_grad_norm = bool(use_grad_norm)
 
-        # Active physics objective.  ``balanced_smoothmax`` is the simplified
-        # objective used by the current training configuration.  ``legacy``
-        # retains the older relative+absolute composite for reproducibility.
+        # Select the physics objective.  The supplied V3-V2loss configuration
+        # deliberately uses ``legacy`` to reproduce V2 optimization semantics;
+        # ``balanced_smoothmax`` remains available only for later ablations.
         objective = str(extra.get("constraint_objective", "legacy")).strip().lower()
         aliases = {
             "balanced": "balanced_smoothmax",
@@ -138,25 +138,12 @@ class Hamiltonian_and_momentum_loss(nn.Module):
                 f"constraint_ratio_eps must be > 0, got {self.constraint_ratio_eps}"
             )
 
-        # Bounded/smoothed gradient balancing.  It is only used by the legacy
-        # objective.  The balanced smooth-max objective already performs
-        # value-aware multi-objective weighting and intentionally bypasses
-        # branch-wise GradNorm.
-        # Bounded/smoothed gradient balancing.  The fixed physical coefficients
-        # remain authoritative; GradNorm only supplies a limited multiplier
-        # around unity.
-        self.grad_norm_update_every = max(1, int(extra.get("grad_norm_update_every", 5)))
-        self.grad_norm_alpha = float(extra.get("grad_norm_alpha", 0.5))
-        self.grad_norm_multiplier_min = float(extra.get("grad_norm_multiplier_min", 0.5))
-        self.grad_norm_multiplier_max = float(extra.get("grad_norm_multiplier_max", 2.0))
-        self.grad_norm_ema_beta = float(extra.get("grad_norm_ema_beta", 0.95))
-        if not (0.0 <= self.grad_norm_ema_beta < 1.0):
-            raise ValueError(
-                f"grad_norm_ema_beta must be in [0,1), got {self.grad_norm_ema_beta}"
-            )
+        # V2-compatible instantaneous inverse-gradient balancing for the
+        # legacy relative+absolute objective.  Recompute every batch by
+        # default, matching the successful V2 boson-star training semantics.
+        self.grad_norm_update_every = max(1, int(extra.get("grad_norm_update_every", 1)))
         self._grad_norm_call_count = 0
-        self._grad_norm_cached_multipliers: torch.Tensor | None = None
-        self._grad_norm_cached_grad_norms: torch.Tensor | None = None
+        self._grad_norm_cached_weights: torch.Tensor | None = None
         self._grad_norm_cached_num_terms: int | None = None
         self.last_balance_metrics: dict[str, torch.Tensor] | None = None
 
@@ -923,137 +910,59 @@ class Hamiltonian_and_momentum_loss(nn.Module):
             shared_parameters: Optional[Sequence[nn.Parameter]],
             base_tensor: torch.Tensor,
     ) -> torch.Tensor:
-        """Combine loss branches while preserving fixed physical priorities.
-
-        GradNorm is deliberately used as a *bounded correction* rather than a
-        replacement for ``data_weight`` / ``rel_weight`` / ``abs_weight`` /
-        Momentum emphasis.  Gradient norms are measured on the unweighted
-        branch losses.  The resulting multipliers are clipped, EMA-smoothed,
-        and kept centred around one.
-        """
-        branch_terms: list[torch.Tensor] = []
-        base_weights: list[float] = []
-        branch_names: list[str] = []
-
+        """Combine explicit data / Ham / Mom branches with optional grad-norm balancing."""
+        weighted_terms = []
         if self.data_weight != 0.0:
-            branch_terms.append(data_term)
-            base_weights.append(float(self.data_weight))
-            branch_names.append("data")
+            weighted_terms.append(self.data_weight * data_term)
         if self.rel_weight != 0.0:
-            branch_terms.append(rel_h_term)
-            base_weights.append(float(self.rel_weight))
-            branch_names.append("rel_h")
-
-            branch_terms.append(rel_m_term)
-            base_weights.append(float(self.rel_weight * self.mom_improve_weight))
-            branch_names.append("rel_m")
+            weighted_terms.append(self.rel_weight * rel_h_term)
+            weighted_terms.append(self.rel_weight * self.mom_improve_weight * rel_m_term)
         if self.abs_weight != 0.0:
-            branch_terms.append(abs_h_term)
-            base_weights.append(float(self.abs_weight))
-            branch_names.append("abs_h")
-
-            branch_terms.append(abs_m_term)
-            base_weights.append(float(self.abs_weight * self.mom_abs_weight))
-            branch_names.append("abs_m")
-
-        if len(branch_terms) == 0:
-            self.last_balance_metrics = None
-            return base_tensor.new_tensor(0.0)
-
-        base_w = branch_terms[0].new_tensor(base_weights).detach()
+            weighted_terms.append(self.abs_weight * abs_h_term)
+            weighted_terms.append(self.abs_weight * self.mom_abs_weight * abs_m_term)
 
         if self.use_grad_norm and shared_parameters is not None:
+            if len(weighted_terms) == 0:
+                return base_tensor.new_tensor(0.0)
+
             self._grad_norm_call_count += 1
             need_refresh = (
-                    self._grad_norm_cached_multipliers is None
-                    or self._grad_norm_cached_num_terms != len(branch_terms)
+                    self._grad_norm_cached_weights is None
+                    or self._grad_norm_cached_num_terms != len(weighted_terms)
                     or ((self._grad_norm_call_count - 1) % self.grad_norm_update_every == 0)
             )
 
-            raw_multipliers = None
             if need_refresh:
-                raw_multipliers, grad_norms = gradient_balance_multipliers(
-                    losses=branch_terms,
+                loss, weights, grad_norms = gradient_normalized_loss(
+                    losses=weighted_terms,
                     shared_parameters=shared_parameters,
-                    alpha=self.grad_norm_alpha,
-                    multiplier_min=self.grad_norm_multiplier_min,
-                    multiplier_max=self.grad_norm_multiplier_max,
                 )
+                self._grad_norm_cached_weights = weights.detach()
+                self._grad_norm_cached_num_terms = len(weighted_terms)
+                if getattr(self, "_collect_metrics_this_call", True):
+                    if self.last_metrics is None:
+                        self.last_metrics = {}
+                    self.last_metrics["grad_norm_refreshed"] = 1.0
+                    for ii, (ww, gg) in enumerate(zip(weights.detach(), grad_norms.detach())):
+                        self.last_metrics[f"grad_norm_weight_{ii}"] = float(ww)
+                        self.last_metrics[f"grad_norm_value_{ii}"] = float(gg)
+                return loss
 
-                if (
-                        self._grad_norm_cached_multipliers is None
-                        or self._grad_norm_cached_num_terms != len(branch_terms)
-                ):
-                    smoothed = raw_multipliers
-                else:
-                    previous = self._grad_norm_cached_multipliers.to(
-                        device=raw_multipliers.device, dtype=raw_multipliers.dtype
-                    )
-                    beta = float(self.grad_norm_ema_beta)
-                    smoothed = beta * previous + (1.0 - beta) * raw_multipliers
-
-                # Preserve the intended bounded correction after smoothing and
-                # keep the mean multiplier at unity so GradNorm does not act as
-                # a hidden global learning-rate schedule.
-                smoothed = torch.clamp(
-                    smoothed,
-                    min=self.grad_norm_multiplier_min,
-                    max=self.grad_norm_multiplier_max,
-                )
-                smoothed = smoothed / torch.clamp_min(smoothed.mean(), 1e-12)
-                smoothed = torch.clamp(
-                    smoothed,
-                    min=self.grad_norm_multiplier_min,
-                    max=self.grad_norm_multiplier_max,
-                ).detach()
-
-                self._grad_norm_cached_multipliers = smoothed
-                self._grad_norm_cached_grad_norms = grad_norms.detach()
-                self._grad_norm_cached_num_terms = len(branch_terms)
-
-            multipliers = self._grad_norm_cached_multipliers.to(
-                device=branch_terms[0].device, dtype=branch_terms[0].dtype
+            weights = self._grad_norm_cached_weights.to(
+                device=weighted_terms[0].device, dtype=weighted_terms[0].dtype
             )
-            grad_norms = (
-                self._grad_norm_cached_grad_norms.to(
-                    device=branch_terms[0].device, dtype=branch_terms[0].dtype
-                )
-                if self._grad_norm_cached_grad_norms is not None
-                else torch.full_like(multipliers, float("nan"))
-            )
-        else:
-            need_refresh = False
-            raw_multipliers = None
-            multipliers = torch.ones_like(base_w)
-            grad_norms = torch.full_like(base_w, float("nan"))
+            combined = base_tensor.new_tensor(0.0)
+            for w, term in zip(weights, weighted_terms):
+                combined = combined + w * term
+            if getattr(self, "_collect_metrics_this_call", True):
+                if self.last_metrics is None:
+                    self.last_metrics = {}
+                self.last_metrics["grad_norm_refreshed"] = 0.0
+            return combined
 
-        combined = base_tensor.new_tensor(0.0)
-        for coeff, multiplier, term in zip(base_w, multipliers, branch_terms):
-            combined = combined + coeff * multiplier * term
-
-        # Device-resident detached diagnostics; train_loop aggregates them once
-        # per outer step without forcing a host synchronisation per mini-batch.
-        diag: dict[str, torch.Tensor] = {
-            "grad_norm_refreshed": base_w.new_tensor(1.0 if need_refresh else 0.0),
-        }
-        for ii, (name, term, coeff, multiplier, grad_norm) in enumerate(
-                zip(branch_names, branch_terms, base_w, multipliers, grad_norms)
-        ):
-            diag[f"branch_loss_{name}"] = term.detach()
-            diag[f"branch_base_weight_{name}"] = coeff.detach()
-            diag[f"grad_norm_value_{name}"] = grad_norm.detach()
-            diag[f"grad_norm_multiplier_{name}"] = multiplier.detach()
-        self.last_balance_metrics = diag
-
-        if getattr(self, "_collect_metrics_this_call", True):
-            if self.last_metrics is None:
-                self.last_metrics = {}
-            self.last_metrics["grad_norm_refreshed"] = float(need_refresh)
-            for name, multiplier, grad_norm in zip(branch_names, multipliers, grad_norms):
-                self.last_metrics[f"grad_norm_multiplier_{name}"] = float(multiplier)
-                self.last_metrics[f"grad_norm_value_{name}"] = float(grad_norm)
-
-        return combined
+        if len(weighted_terms) == 0:
+            return base_tensor.new_tensor(0.0)
+        return sum(weighted_terms)
 
     def _compute_improvement_rel_loss(
             self,

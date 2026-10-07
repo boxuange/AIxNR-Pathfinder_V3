@@ -34,7 +34,7 @@ neighbor_forward_batch_size: 128
 # Batch size used when forward-predicting neighboring boxes
 # for ghost-zone based constraint evaluation.
 
-write_out_freq: 500
+write_out_freq: 1000
 
 # model_best.pth is selected by a smoothed validation constraint score rather
 # than instantaneous training/validation loss.  The raw score is the worst of
@@ -43,6 +43,11 @@ write_out_freq: 500
 best_checkpoint_metric: constraint_four_metric_ema
 best_checkpoint_ema_beta: 0.98
 best_checkpoint_min_delta: 0.0
+# Also save model_best_valloss.pth whenever raw validation loss improves.
+# This does not affect training; it lets us compare the V2-style selector with
+# the V3 four-constraint selector on the identical trajectory.
+save_dual_best_checkpoints: true
+best_valloss_checkpoint_min_delta: 0.0
 # Save checkpoint every N steps.
 
 
@@ -63,7 +68,7 @@ factor: 1
 
 # Short experiment/output directory name.
 # Results are written to models/<run_name>/.
-run_name: "smooth4_tau0p2"
+run_name: "v3_v2loss_18to13"
 
 # Residual-block scaling ablation.
 # Keep the residual blocks at a fixed strength throughout the run so the
@@ -121,55 +126,117 @@ loss: Ham_mom
 ham_mom_version: "default"
 # Default combined loss wrapper.
 
-
-# ------------------------------------------------------------
-# 5.0 Simplified four-diagnostic objective
-# ------------------------------------------------------------
-
-constraint_objective: "balanced_smoothmax"
-# Active physics objective:
-#   H_L1 / H_L1(ref), H_L2 / H_L2(ref),
-#   M_L1 / M_L1(ref), M_L2 / M_L2(ref)
-# combined with one smooth maximum.  No hand-set H/M or L1/L2 weights.
-
-constraint_smoothmax_tau: 0.20
-# Smooth-max temperature.  Smaller values approach a hard maximum;
-# 0.20 keeps the objective smooth while emphasizing the worst diagnostic.
-
-constraint_ratio_eps: 1e-30
-# Numerical floor used only in the dimensionless reference ratios.
+# V3 keeps the three-layer channel architecture, diagnostics and inference
+# machinery, but restores the successful V2 relative+absolute objective.
+constraint_objective: "legacy"
 
 
 # ------------------------------------------------------------
-# 5.1 Weak data-fidelity anchor
+# 5.0 New unified loss controls (for modified loss code)
+# ------------------------------------------------------------
+
+use_consistent_masked_data_loss: true
+# Keep masked and unmasked data loss under the same definition.
+
+use_masked_abs_scale_init: true
+# Initialize abs scales from the true constraints seen in real forward,
+# instead of from an earlier global unmasked estimate.
+
+use_masked_rel_floor_init: true
+# Initialize relative floors from the true constraints seen in real forward.
+
+use_eager_abs_scale_init: false
+# Do NOT eagerly initialize abs scales from cached global constraints.
+
+rel_weight_cap_mode: "none"
+# IMPORTANT for boson-star:
+# Do not apply black-hole-style puncture weight capping here.
+# Options: "none" | "fixed" | "quantile"
+
+rel_weight_cap_h: null
+rel_weight_cap_m: null
+rel_weight_cap_quantile: 0.99
+# Kept for compatibility only when rel_weight_cap_mode="none".
+
+
+# ------------------------------------------------------------
+# 5.1 Improvement targets
+# ------------------------------------------------------------
+
+alpha_improve: 0.2
+# Encourage Ham_pred to go below about 20% of Ham_true
+# in the relative-improvement branch.
+
+mom_alpha_improve: 0.3
+# Less aggressive than 0.1.
+# This is usually much safer for boson-star Momentum.
+
+
+# ------------------------------------------------------------
+# 5.2 Top-level loss weights
 # ------------------------------------------------------------
 
 data_weight: 1e-5
-# Preserve the existing weak proximity anchor so the corrected state stays
-# close to the reference NR state.  It is not part of the adaptive physics
-# balancing and is not reweighted by GradNorm.
+# Small data-fidelity anchor.
+# Keeps data fitting secondary to constraint improvement.
 
-use_consistent_masked_data_loss: true
-# Use the same masked DataLoss definition in train/validation paths.
+rel_weight: 0.5
+# Relative-improvement branch weight.
 
-data_charbonnier_eps: 1e-8
-# Existing robust data-anchor epsilon; unchanged in this first clean test.
+abs_weight: 2.0
+# Absolute-constraint branch weight.
+# Keep this dominant for the successful boson-star setup.
+
+mom_improve_weight: 1.5
+# Extra Momentum emphasis inside the relative branch.
+
+mom_abs_weight: 1.5
+# Extra Momentum emphasis inside the absolute branch.
+
+use_grad_norm: true
+# Keep enabled here because your boson-star setup has already
+# shown good behavior with it.
+# If iteration speed becomes too slow, this is the first switch
+# you can try turning off.
 
 
 # ------------------------------------------------------------
-# 5.2 Stability / ablation controls
+# 5.3 Stability knobs
 # ------------------------------------------------------------
-
-use_grad_norm: false
-# Deliberately disabled for the new objective.  The smooth maximum already
-# reallocates weight among the four normalized diagnostics.  Keeping GradNorm
-# off avoids adding a second competing adaptive controller.
 
 enable_loss_curriculum: false
-# The old rel/abs curriculum is incompatible with the simplified objective.
+# Keep fixed loss rules for diagnosis / comparison.
 
+# Never disable the data-fidelity anchor based on Hamiltonian/Momentum
+# distribution shifts.  Those shifts do not measure field-space proximity.
 auto_disable_data_term: false
-# Never remove the field-space proximity anchor during training.
+
+data_charbonnier_eps: 1e-8
+# Robust Charbonnier epsilon for data loss.
+
+constraint_charbonnier_eps: 1e-8
+# Robust Charbonnier epsilon for constraint-related loss.
+
+ham_rel_floor_quantile: 0.05
+# Robust floor for Hamiltonian relative term.
+
+mom_rel_floor_quantile: 0.05
+# Robust floor for Momentum relative term.
+
+ham_rel_ref: 1e-4
+# Reference scale for Hamiltonian relative weighting.
+
+mom_rel_ref: 1e-6
+# Reference scale for Momentum relative weighting.
+
+ham_rel_power: 2.0
+# Softer-than-cubic weighting for large-Ham points.
+
+mom_rel_power: 2.0
+# Same soft weighting for Momentum.
+
+abs_scale_quantile: 0.75
+# Robust absolute scale estimate.
 
 
 # ------------------------------------------------------------
@@ -263,22 +330,20 @@ train_ratio: 0.8
 u_exponent: 1
 # Exponent used in absolute-loss scaling logic.
 
-lr_scheduler: cosine_hold
-# Monotonic cosine decay with no restart.  Decay for 18k outer steps,
-# then hold the floor LR for the final 2k fine-tuning steps.
+lr_scheduler: cosine
+# One smooth cosine decay across the full 20k run.  With T_0=20000
+# there is no warm restart before training ends.
 
-max_lr: 0.00005      # kept consistent with lr_adam; used by other schedulers
+max_lr: 0.0005
 base_lr: 0.00001
 warmup_steps: 0
-cosine_decay_steps: 18000
-eta_min: 0.000002
-
-# Legacy cosine/warm-restart knobs retained for config compatibility only;
-# they are not used by lr_scheduler: cosine_hold.
 T_0: 20000
 T_mult: 1.0
 cycle_decay: 1.0
+eta_min: 0.000008    # for cos low bound
 decay_ratio: 0.1
+# T_0 equals n_steps, so the first restart would occur only after the run ends.
+# T_mult and cycle_decay are therefore inert during the standard 20k run.
 
 
 # ============================================================
@@ -503,6 +568,10 @@ use_traceless_projection: true
 # ============================================================
 # THREE-LAYER CHANNEL ARCHITECTURE
 # ============================================================
+# INTENTIONALLY KEPT FROM V3 FOR THIS ABLATION.  The full NR state remains 29
+# channels, the CNN sees 18 selected context variables, and only 13 residual
+# corrections are emitted.  If V2 optimisation does not recover the baseline,
+# the next isolated ablation should change only the visible layer 18 -> 29.
 # Layer 1: full state.  num_channels=29 above remains the complete boson-star
 # NR state used by HDF5 I/O, algebraic projections and constraint evaluation.
 #
@@ -599,15 +668,12 @@ compact_trainable_tail: true
 spatial_batching: false
 spatial_batch_seed: 3
 
-# Dormant legacy GradNorm settings.  They are ignored while use_grad_norm=false
-# and are retained only so an old loss ablation can be reproduced without
-# reconstructing the previous configuration.
-grad_norm_parameter_scope: last_block_tail
-grad_norm_update_every: 5
-grad_norm_alpha: 0.5
-grad_norm_multiplier_min: 0.5
-grad_norm_multiplier_max: 2.0
-grad_norm_ema_beta: 0.95
+# Restore the successful V2 GradNorm semantics: gradient magnitudes are
+# measured with respect to all trainable model parameters and refreshed every
+# batch.  The implementation in gradient_normalization.py is also restored to
+# the V2 instantaneous inverse-gradient normalization.
+grad_norm_parameter_scope: all
+grad_norm_update_every: 1
 
 # Compute only the first/second derivatives actually used by Ham/Mom.
 # d1: chi,h,K,A,Gamma,(phi_Re,phi_Im); d2: chi,h only.

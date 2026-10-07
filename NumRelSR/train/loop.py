@@ -916,8 +916,9 @@ def train_loop(
     train_selected_points_local = torch.zeros((), device=device, dtype=torch.int64)
     gradnorm_static_shared = _select_gradnorm_parameters(net, config)
     gradnorm_scope = str(config.get("grad_norm_parameter_scope", "all")).strip().lower()
-    # Device-resident accumulation of the bounded GradNorm diagnostics.  These
-    # are materialised only once at the end of the outer step.
+    # Optional device-resident accumulation of loss-balance diagnostics.
+    # V2-compatible GradNorm reports its detailed weights through last_metrics;
+    # newer objectives may additionally expose last_balance_metrics here.
     balance_metric_sums: dict[str, torch.Tensor] = {}
     balance_metric_count = 0
 
