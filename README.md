@@ -46,7 +46,6 @@ factor_0.yaml                 # alternative training configuration
 apply_model_to_hdf5_native_valstyle.py
                                # single-checkpoint HDF5 correction/diagnostics
 run_3gpu.sh                   # example three-GPU torchrun launcher
-jobscript.pbs                 # site-specific scheduler example (not for Tursa)
 ```
 
 ## Requirements
@@ -147,14 +146,3 @@ The script supports `exact_valloop_write`, `boxwise` and `full_volume` inference
 
 The next stage is to improve GPU efficiency and extend the correction method beyond fixed-resolution data, including multi-resolution training, refinement-interface handling and compatibility with GRChombo's AMR hierarchy. These are **development objectives**, not features claimed to be complete in V3.
 
-## Citation
-
-If you use this code or its results, please cite:
-
-Bo-Xuan Ge, Ming-Zhang Hu, He Wang and Yi-Bo Yang, *Learning Physically Structured Corrections for Numerical Relativity*.
-
-Publication identifiers and a BibTeX entry will be added when available.
-
-## Licence
-
-**No software licence is included in this V3 archive.** Please check the repository's licensing terms before reuse or redistribution. A `LICENSE` file should be added before public release if external use is intended.
